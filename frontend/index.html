@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KOS-KU - Login</title><link rel="stylesheet" href="css/style.css"></head>
+<body><div class="auth"><div class="auth-card">
+  <div class="logo">K</div><h1>Selamat Datang</h1><p class="sub">Masuk ke KOS-KU untuk mengelola kos Anda</p>
+  <label>Email</label><input id="email" type="email" placeholder="admin@kosku.id" value="admin@kosku.id">
+  <label>Password</label><input id="password" type="password" placeholder="Masukkan password" value="admin123">
+  <div class="row"><span><input type="checkbox" id="remember">Ingat saya</span><a href="#">Lupa password?</a></div>
+  <div style="margin-top:18px"><button class="btn block" id="btnLogin">LOGIN</button></div>
+  <div class="msg" id="msg"></div>
+  <div class="foot">Belum punya akun? <a href="register.html">Register</a></div>
+</div></div>
+<script src="js/config.js"></script>
+<script>
+document.getElementById('btnLogin').onclick = async () => {
+  const msg = document.getElementById('msg'); msg.textContent = '';
+  try {
+    const r = await fetch(API_BASE + '/auth/login', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({email: email.value, password: password.value})});
+    const d = await r.json();
+    if (!r.ok) { msg.textContent = d.error; return; }
+    localStorage.setItem('token', d.token); localStorage.setItem('nama', d.nama);
+    location.href = 'dashboard.html';
+  } catch (e) { msg.textContent = 'Tidak bisa terhubung ke backend: ' + API_BASE; }
+};
+</script></body></html>
