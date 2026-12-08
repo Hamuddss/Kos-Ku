@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>KOS-KU - Profil Anggota</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Poppins:wght@600;700&display=swap"
+    rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">KOS<span>-KU</span></div>
+      <nav class="nav">
+        <a href="index.html">Login</a>
+        <a href="register.html">Register</a>
+        <a href="profil.html" class="active">Profil Anggota</a>
+      </nav>
+    </aside>
+    <main class="main">
+      <div class="top">
+        <h2>Profil Anggota</h2><span class="who">Kelompok MinLit &middot; IF-48-12</span>
+      </div>
+      <section class="card about">
+        <p><strong>KOS-KU</strong>: aplikasi manajemen kos-kosan (kamar, penghuni, pembayaran, dan penunggak).</p>
+        <p>Front-end HTML/CSS/JavaScript, back-end REST API Flask. Mata kuliah Komputasi Awan dan Terdistribusi, dosen
+          SS - Setyorini, Program Studi Informatika, Universitas Telkom.</p>
+      </section>
+      <div class="members" id="anggota"></div>
+    </main>
+  </div>
+  <script>
+    // Satu objek per anggota. Isi "foto" (mis. "foto/imran.jpg") jika ingin menampilkan foto.
+    const anggota = [
+      { nama: "Fadhil Syahda Andira", nim: "103012430052", peran: "Wireframe dan perencanaan desain" },
+      { nama: "Muhammad Sheva Wardana", nim: "103012400393", peran: "Kode aplikasi, arsitektur dan masalah" },
+      { nama: "Ahmad Kadhim", nim: "103012400230", peran: "Kode aplikasi, penghapusan resource" },
+      { nama: "Hamad Dafala", nim: "103012400386", peran: "Wireframe, kode aplikasi" },
+      { nama: "A. Muh. Imran Ramadhan A", nim: "103012400371", peran: "Server Linux, penghapusan resource" }
+    ];
+    const el = document.getElementById("anggota");
+    anggota.forEach(a => {
+      const card = document.createElement("article"); card.className = "card member";
+      const av = document.createElement("div"); av.className = "avatar";
+      if (a.foto) { const i = document.createElement("img"); i.src = a.foto; i.alt = "Foto " + a.nama; av.appendChild(i); }
+      else av.textContent = a.nama.split(" ").filter(w => /^[A-Za-z]/.test(w)).map(w => w[0]).slice(0, 2).join("").toUpperCase();
+      const h = document.createElement("h3"); h.textContent = a.nama;
+      const n = document.createElement("p"); n.className = "nim"; n.textContent = "NIM " + a.nim;
+      const b = document.createElement("span"); b.className = "badge"; b.textContent = "Kelompok MinLit";
+      const r = document.createElement("p"); r.className = "role"; r.textContent = a.peran;
+      card.append(av, h, n, b, r); el.appendChild(card);
+    });
+  </script>
+</body>
+
+</html>

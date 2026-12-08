@@ -27,3 +27,7 @@ Login demo: `admin@kosku.id` / `admin123`. Alamat backend diatur di `frontend/js
 ## Catatan
 Data tiap instance berdiri sendiri (in-memory). Saat dijalankan di banyak instance di belakang
 Load Balancer, aktifkan sticky session; token login ditandatangani (SECRET_KEY sama) sehingga sah di semua instance.
+
+## Deploy front-end ke Vercel (Tugas 12)
+Import repository ini di vercel.com, lalu isi **Root Directory = `frontend`**, Framework Preset **Other**, kosongkan Build Command dan Output Directory.
+Halaman profil seluruh anggota: `/profil.html`. Backend Flask tidak ikut di-deploy di Vercel, sehingga login memerlukan `API_BASE` (`frontend/js/config.js`) yang menunjuk ke backend yang sedang berjalan.

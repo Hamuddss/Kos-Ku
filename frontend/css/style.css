@@ -189,7 +189,6 @@ select:focus {
 }
 
 .brand {
-    font-family: 'Segone UI', sans-serif;
     color: #fff;
     font-size: 20px;
     padding: 0 10px 22px
@@ -205,7 +204,7 @@ select:focus {
     border-radius: 8px;
     color: #CBD5E1;
     text-decoration: none;
-    font-weight: 600;
+    font-weight: 500;
     margin-bottom: 4px;
     cursor: pointer
 }
@@ -217,8 +216,7 @@ select:focus {
 }
 
 .nav a.active {
-    border-left: 3px solid var(--secondary);
-    font-weight: 1000;
+    border-left: 3px solid var(--secondary)
 }
 
 .side .bottom {
@@ -439,4 +437,91 @@ td {
 
 .hidden {
     display: none
+}
+
+/* Halaman Profil Anggota */
+.members {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 16px;
+    margin-top: 16px
+}
+
+.member {
+    border-top: 4px solid var(--primary)
+}
+
+.member:first-child {
+    border-top-color: #1E40AF
+}
+
+.avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: var(--primary);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font: 600 20px 'Poppins', sans-serif;
+    margin-bottom: 14px;
+    overflow: hidden
+}
+
+.avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover
+}
+
+.member h3 {
+    font-size: 15px
+}
+
+.member .nim {
+    color: var(--muted);
+    margin: 4px 0 12px
+}
+
+.member .role {
+    margin: 10px 0 0
+}
+
+.badge {
+    display: inline-block;
+    background: #DBEAFE;
+    color: var(--primary-d);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600
+}
+
+.about {
+    border-left: 4px solid var(--primary)
+}
+
+.about p {
+    margin: 4px 0
+}
+
+.nav a:focus-visible,
+.btn:focus-visible {
+    outline: 3px solid var(--secondary);
+    outline-offset: 2px
+}
+
+@media (max-width:700px) {
+    .app {
+        flex-direction: column
+    }
+
+    .side {
+        width: 100%
+    }
+
+    .cards {
+        grid-template-columns: 1fr 1fr
+    }
 }
