@@ -5,13 +5,16 @@ serta fallback otomatis ke in-memory dict untuk pengujian lokal tanpa DB.
 Komunikasi dengan frontend memakai protokol HTTP (JSON).
 Jalankan lokal:  python app.py   -> http://localhost:5000
 """
+import atexit
 from contextlib import contextmanager
 from datetime import date
 from functools import wraps
 import os
 from pathlib import Path
+import queue
 import socket
 import threading
+import time
 
 from flask import Flask, jsonify, request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -140,6 +143,8 @@ ALLOWED_FIELDS = {
 
 _db_init_lock = threading.Lock()
 _db_initialized = False
+_pg_pool = queue.LifoQueue(maxsize=5)
+_IDLE_CHECK_SECONDS = 45.0
 
 
 def get_database_url():
@@ -161,10 +166,66 @@ def _connect_pg():
         raise RuntimeError("DATABASE_URL belum diatur")
     if psycopg2 is None:
         raise RuntimeError("psycopg2-binary belum terpasang")
-    kwargs = {"cursor_factory": RealDictCursor, "connect_timeout": 10}
+    kwargs = {
+        "cursor_factory": RealDictCursor,
+        "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+    }
     if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
         kwargs["sslmode"] = "require"
     return psycopg2.connect(dsn, **kwargs)
+
+
+def _close_quietly(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _close_pg_pool():
+    while True:
+        try:
+            conn, _ = _pg_pool.get_nowait()
+        except queue.Empty:
+            break
+        _close_quietly(conn)
+
+
+atexit.register(_close_pg_pool)
+
+
+def _borrow_pg_conn():
+    now = time.monotonic()
+    while True:
+        try:
+            conn, last_used = _pg_pool.get_nowait()
+        except queue.Empty:
+            return _connect_pg()
+        if getattr(conn, "closed", 0):
+            continue
+        if now - last_used > _IDLE_CHECK_SECONDS:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                conn.commit()
+            except Exception:
+                _close_quietly(conn)
+                continue
+        return conn
+
+
+def _release_pg_conn(conn, broken=False):
+    if broken or getattr(conn, "closed", 0):
+        _close_quietly(conn)
+        return
+    try:
+        _pg_pool.put_nowait((conn, time.monotonic()))
+    except queue.Full:
+        _close_quietly(conn)
 
 
 def _init_schema_and_seed(conn):
@@ -256,30 +317,41 @@ def ensure_db_initialized():
     with _db_init_lock:
         if _db_initialized:
             return
-        conn = _connect_pg()
+        conn = _borrow_pg_conn()
+        broken = False
         try:
             _init_schema_and_seed(conn)
             _db_initialized = True
         except Exception:
-            conn.rollback()
+            broken = True
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             raise
         finally:
-            conn.close()
+            _release_pg_conn(conn, broken=broken)
 
 
 @contextmanager
 def db_cursor():
     ensure_db_initialized()
-    conn = _connect_pg()
+    conn = _borrow_pg_conn()
+    broken = False
     try:
         with conn.cursor() as cur:
             yield cur
         conn.commit()
-    except Exception:
-        conn.rollback()
+    except Exception as exc:
+        if psycopg2 is not None and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+            broken = True
+        try:
+            conn.rollback()
+        except Exception:
+            broken = True
         raise
     finally:
-        conn.close()
+        _release_pg_conn(conn, broken=broken)
 
 
 def _verify_password(stored, candidate):
@@ -746,6 +818,76 @@ def arrears():
         with db_cursor() as cur:
             return jsonify(_arrears_pg(cur, bulan))
     return jsonify(_arrears_mem(bulan))
+
+
+def _compute_stats(rooms_list, tenants_list, payments_list, bulan):
+    total = len(rooms_list)
+    terisi = sum(1 for r in rooms_list if r["status"] == "terisi")
+    rooms_by_id = {r["id"]: r for r in rooms_list}
+    tenants_by_id = {t["id"]: t for t in tenants_list}
+
+    paid_this_month = {
+        p["tenant_id"]
+        for p in payments_list
+        if p["bulan"] == bulan and p["status"] == "lunas"
+    }
+    menunggak = sum(
+        1 for t in tenants_list if t["status"] == "aktif" and t["id"] not in paid_this_month
+    )
+
+    income = {}
+    for p in payments_list:
+        if p["status"] == "lunas":
+            income[p["bulan"]] = income.get(p["bulan"], 0) + int(p["jumlah"])
+
+    recent_sorted = sorted(
+        payments_list,
+        key=lambda x: (x["tgl_bayar"], len(x["id"]), x["id"]),
+        reverse=True,
+    )[:5]
+    recent = [
+        {
+            **p,
+            "nama": tenants_by_id.get(p["tenant_id"], {}).get("nama", "-"),
+            "nomor": rooms_by_id.get(p["room_id"], {}).get("nomor", "-"),
+        }
+        for p in recent_sorted
+    ]
+    return {
+        "total_kamar": total,
+        "terisi": terisi,
+        "kosong": total - terisi,
+        "menunggak": menunggak,
+        "bulan": bulan,
+        "pendapatan_per_bulan": dict(sorted(income.items())),
+        "pembayaran_terbaru": recent,
+    }
+
+
+@app.get("/bootstrap")
+@auth_required
+def bootstrap():
+    """Ambil rooms, tenants, payments, dan ringkasan stats dalam 1 request & 1 koneksi DB."""
+    bulan = date.today().strftime("%Y-%m")
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT * FROM rooms ORDER BY LENGTH(id), id")
+            rooms_list = [dict(row) for row in cur.fetchall()]
+            cur.execute("SELECT * FROM tenants ORDER BY LENGTH(id), id")
+            tenants_list = [dict(row) for row in cur.fetchall()]
+            cur.execute("SELECT * FROM payments ORDER BY LENGTH(id), id")
+            payments_list = [dict(row) for row in cur.fetchall()]
+    else:
+        rooms_list = [{"id": k, **v} for k, v in ROOMS.items()]
+        tenants_list = [{"id": k, **v} for k, v in TENANTS.items()]
+        payments_list = [{"id": k, **v} for k, v in PAYMENTS.items()]
+
+    return jsonify({
+        "rooms": rooms_list,
+        "tenants": tenants_list,
+        "payments": payments_list,
+        "stats": _compute_stats(rooms_list, tenants_list, payments_list, bulan),
+    })
 
 
 @app.get("/stats")
