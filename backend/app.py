@@ -1,29 +1,81 @@
-"""KOS-KU Backend - REST API Manajemen Kos-kosan (tanpa database).
+"""KOS-KU Backend - REST API Manajemen Kos-kosan.
 
-Semua data disimpan di dict Python (ROOMS, TENANTS, PAYMENTS, USERS).
+Mendukung PostgreSQL (Neon) melalui env var DATABASE_URL / POSTGRES_URL,
+serta fallback otomatis ke in-memory dict untuk pengujian lokal tanpa DB.
 Komunikasi dengan frontend memakai protokol HTTP (JSON).
-Jalankan:  python app.py   -> http://localhost:5000
+Jalankan lokal:  python app.py   -> http://localhost:5000
 """
-import os
-import socket
+from contextlib import contextmanager
 from datetime import date
 from functools import wraps
+import os
+from pathlib import Path
+import socket
+import threading
 
 from flask import Flask, jsonify, request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:  # pragma: no cover - optional for local in-memory mode
+    psycopg2 = None
+    RealDictCursor = None
 
 app = Flask(__name__)
 
+
+class StripApiPrefixMiddleware:
+    """Izinkan route yang sama diakses baik via /auth/login maupun /api/auth/login."""
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if path == "/api" or path == "/api/":
+            environ["PATH_INFO"] = "/"
+        elif path.startswith("/api/"):
+            environ["PATH_INFO"] = path[4:]
+        return self.wsgi_app(environ, start_response)
+
+
+app.wsgi_app = StripApiPrefixMiddleware(app.wsgi_app)
+
+def _load_local_env():
+    """Muat .env.local / .env dari root proyek saat dijalankan lokal (tanpa menimpa env Vercel)."""
+    root = Path(__file__).resolve().parent.parent
+    for name in (".env.local", ".env"):
+        path = root / name
+        if not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+
+
+_load_local_env()
+
 # ----------------------------------------------------------------------------
-# Data hardcoded (pengganti database)
+# Konfigurasi & data seed
 # ----------------------------------------------------------------------------
-USERS = {"admin@kosku.id": {"nama": "Pemilik Kos", "password": "admin123"}}
-# Token ditandatangani (stateless) agar login tetap valid walau request dilayani
-# instance lain di belakang Load Balancer. SECRET_KEY harus sama di semua instance.
 SIGNER = URLSafeTimedSerializer(os.environ.get("SECRET_KEY", "kosku-dev-secret"))
 TOKEN_MAX_AGE = 8 * 3600
 
-ROOMS = {
+SEED_USERS = {
+    "admin@kosku.id": {"nama": "Pemilik Kos", "password": "admin123"},
+}
+SEED_ROOMS = {
     "K01": {"nomor": "101", "tipe": "AC", "harga": 1500000, "status": "terisi"},
     "K02": {"nomor": "102", "tipe": "Kipas", "harga": 900000, "status": "kosong"},
     "K03": {"nomor": "103", "tipe": "AC", "harga": 1500000, "status": "terisi"},
@@ -31,17 +83,17 @@ ROOMS = {
     "K05": {"nomor": "105", "tipe": "AC", "harga": 1500000, "status": "terisi"},
     "K06": {"nomor": "106", "tipe": "Kipas", "harga": 900000, "status": "kosong"},
 }
-TENANTS = {
+SEED_TENANTS = {
     "T01": {"nama": "Budi", "telepon": "081211110001", "room_id": "K01", "tgl_masuk": "2026-07-01", "status": "aktif"},
     "T02": {"nama": "Sari", "telepon": "081211110002", "room_id": "K03", "tgl_masuk": "2026-07-01", "status": "aktif"},
     "T03": {"nama": "Andi", "telepon": "081211110003", "room_id": "K04", "tgl_masuk": "2026-08-01", "status": "aktif"},
     "T04": {"nama": "Rina", "telepon": "081211110004", "room_id": "K05", "tgl_masuk": "2026-09-01", "status": "aktif"},
     "T05": {"nama": "Dedi", "telepon": "081211110005", "room_id": None, "tgl_masuk": "2026-05-01", "status": "nonaktif"},
 }
-PAYMENTS = {}
 
 
-def _seed_payments():
+def _build_seed_payments():
+    out = {}
     n = 1
     plan = {
         "T01": ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"],
@@ -50,26 +102,205 @@ def _seed_payments():
         "T04": ["2026-09", "2026-10", "2026-11"],
     }
     for tid, months in plan.items():
-        room = ROOMS[TENANTS[tid]["room_id"]]
+        room = SEED_ROOMS[SEED_TENANTS[tid]["room_id"]]
         for m in months:
-            PAYMENTS[f"P{n:02d}"] = {
-                "tenant_id": tid, "room_id": TENANTS[tid]["room_id"], "bulan": m,
-                "jumlah": room["harga"], "tgl_bayar": f"{m}-03", "status": "lunas",
+            out[f"P{n:02d}"] = {
+                "tenant_id": tid,
+                "room_id": SEED_TENANTS[tid]["room_id"],
+                "bulan": m,
+                "jumlah": room["harga"],
+                "tgl_bayar": f"{m}-03",
+                "status": "lunas",
             }
             n += 1
+    return out
 
 
-_seed_payments()
+# Fallback in-memory saat DATABASE_URL tidak diset (pengembangan lokal)
+USERS = {
+    email: {"nama": u["nama"], "password": generate_password_hash(u["password"])}
+    for email, u in SEED_USERS.items()
+}
+ROOMS = {k: dict(v) for k, v in SEED_ROOMS.items()}
+TENANTS = {k: dict(v) for k, v in SEED_TENANTS.items()}
+PAYMENTS = _build_seed_payments()
+
 STORES = {"rooms": (ROOMS, "K"), "tenants": (TENANTS, "T"), "payments": (PAYMENTS, "P")}
+PREFIXES = {"rooms": "K", "tenants": "T", "payments": "P"}
 REQUIRED = {
     "rooms": ["nomor", "tipe", "harga"],
     "tenants": ["nama", "telepon"],
     "payments": ["tenant_id", "bulan"],
 }
+ALLOWED_FIELDS = {
+    "rooms": ("nomor", "tipe", "harga", "status"),
+    "tenants": ("nama", "telepon", "room_id", "tgl_masuk", "status"),
+    "payments": ("tenant_id", "room_id", "bulan", "jumlah", "tgl_bayar", "status"),
+}
+
+_db_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def get_database_url():
+    raw = (os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
+    return raw or None
+
+
+def use_postgres():
+    return bool(get_database_url())
+
+
+def _connect_pg():
+    dsn = get_database_url()
+    if not dsn:
+        raise RuntimeError("DATABASE_URL belum diatur")
+    if psycopg2 is None:
+        raise RuntimeError("psycopg2-binary belum terpasang")
+    kwargs = {"cursor_factory": RealDictCursor, "connect_timeout": 10}
+    if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
+        kwargs["sslmode"] = "require"
+    return psycopg2.connect(dsn, **kwargs)
+
+
+def _init_schema_and_seed(conn):
+    ddl_statements = [
+        """
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            email TEXT PRIMARY KEY,
+            nama TEXT NOT NULL,
+            password TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS rooms (
+            id TEXT PRIMARY KEY,
+            nomor TEXT NOT NULL,
+            tipe TEXT NOT NULL,
+            harga INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'kosong'
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            nama TEXT NOT NULL,
+            telepon TEXT NOT NULL,
+            room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+            tgl_masuk TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'aktif'
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS payments (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+            bulan TEXT NOT NULL,
+            jumlah INTEGER NOT NULL DEFAULT 0,
+            tgl_bayar TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'lunas'
+        )
+        """,
+    ]
+    with conn.cursor() as cur:
+        for stmt in ddl_statements:
+            cur.execute(stmt)
+        cur.execute(
+            "INSERT INTO app_meta (key, value) VALUES ('seeded', '1') "
+            "ON CONFLICT (key) DO NOTHING RETURNING key"
+        )
+        should_seed = cur.fetchone() is not None
+        if should_seed:
+            for email, u in SEED_USERS.items():
+                cur.execute(
+                    "INSERT INTO users (email, nama, password) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (email) DO NOTHING",
+                    (email, u["nama"], generate_password_hash(u["password"])),
+                )
+            for rid, r in SEED_ROOMS.items():
+                cur.execute(
+                    "INSERT INTO rooms (id, nomor, tipe, harga, status) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                    (rid, r["nomor"], r["tipe"], r["harga"], r["status"]),
+                )
+            for tid, t in SEED_TENANTS.items():
+                cur.execute(
+                    "INSERT INTO tenants (id, nama, telepon, room_id, tgl_masuk, status) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                    (tid, t["nama"], t["telepon"], t["room_id"], t["tgl_masuk"], t["status"]),
+                )
+            for pid, p in _build_seed_payments().items():
+                cur.execute(
+                    "INSERT INTO payments (id, tenant_id, room_id, bulan, jumlah, tgl_bayar, status) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+                    (pid, p["tenant_id"], p["room_id"], p["bulan"], p["jumlah"], p["tgl_bayar"], p["status"]),
+                )
+    conn.commit()
+
+
+def ensure_db_initialized():
+    global _db_initialized
+    if _db_initialized or not use_postgres():
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        conn = _connect_pg()
+        try:
+            _init_schema_and_seed(conn)
+            _db_initialized = True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+@contextmanager
+def db_cursor():
+    ensure_db_initialized()
+    conn = _connect_pg()
+    try:
+        with conn.cursor() as cur:
+            yield cur
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _verify_password(stored, candidate):
+    if stored.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored, candidate)
+    return stored == candidate
+
+
+def _next_id(existing_ids, prefix):
+    max_num = 0
+    for item_id in existing_ids:
+        if item_id.startswith(prefix) and item_id[len(prefix):].isdigit():
+            max_num = max(max_num, int(item_id[len(prefix):]))
+    n = max_num + 1
+    while f"{prefix}{n:02d}" in existing_ids:
+        n += 1
+    return f"{prefix}{n:02d}"
 
 
 # ----------------------------------------------------------------------------
-# Helper
+# Helper HTTP & Auth
 # ----------------------------------------------------------------------------
 @app.after_request
 def add_cors(resp):
@@ -88,6 +319,18 @@ def err(msg, code=400):
     return jsonify({"error": msg}), code
 
 
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc):
+    if isinstance(exc, HTTPException):
+        return err(exc.description, exc.code)
+    app.logger.exception("Unhandled server error")
+    if psycopg2 is not None and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+        return err("Gagal terhubung ke database PostgreSQL. Periksa DATABASE_URL di Vercel.", 503)
+    if psycopg2 is not None and isinstance(exc, psycopg2.IntegrityError):
+        return err("Data melanggar relasi atau constraint database.", 409)
+    return err("Terjadi kesalahan pada server", 500)
+
+
 def auth_required(fn):
     @wraps(fn)
     def wrapper(*a, **kw):
@@ -100,47 +343,82 @@ def auth_required(fn):
     return wrapper
 
 
-def new_id(store, prefix):
-    n = len(store) + 1
-    while f"{prefix}{n:02d}" in store:
-        n += 1
-    return f"{prefix}{n:02d}"
-
-
 # ----------------------------------------------------------------------------
 # Health check & auth
 # ----------------------------------------------------------------------------
+@app.get("/")
+def root_info():
+    return jsonify({
+        "service": "KOS-KU API",
+        "status": "ok",
+        "storage": "postgres" if use_postgres() else "memory",
+    })
+
+
 @app.get("/health")
 def health():
-    """Dipakai Load Balancer (target group) untuk health check."""
-    return jsonify({"status": "ok", "instance": socket.gethostname()})
+    """Dipakai Load Balancer / monitoring untuk health check."""
+    info = {
+        "status": "ok",
+        "instance": socket.gethostname(),
+        "storage": "postgres" if use_postgres() else "memory",
+    }
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT 1 AS ok")
+            info["db_ok"] = cur.fetchone()["ok"] == 1
+    return jsonify(info)
 
 
 @app.post("/auth/register")
 def register():
     d = request.get_json(silent=True) or {}
-    if not all(d.get(k) for k in ("nama", "email", "password")):
+    nama = (d.get("nama") or "").strip()
+    email = (d.get("email") or "").strip().lower()
+    password = d.get("password") or ""
+    if not nama or not email or not password:
         return err("nama, email, password wajib diisi")
-    if d["email"] in USERS:
-        return err("Email sudah terdaftar", 409)
-    USERS[d["email"]] = {"nama": d["nama"], "password": d["password"]}
+
+    hashed = generate_password_hash(password)
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT 1 FROM users WHERE email = %s", (email,))
+            if cur.fetchone():
+                return err("Email sudah terdaftar", 409)
+            cur.execute(
+                "INSERT INTO users (email, nama, password) VALUES (%s, %s, %s)",
+                (email, nama, hashed),
+            )
+    else:
+        if email in USERS:
+            return err("Email sudah terdaftar", 409)
+        USERS[email] = {"nama": nama, "password": hashed}
     return jsonify({"message": "Registrasi berhasil"}), 201
 
 
 @app.post("/auth/login")
 def login():
     d = request.get_json(silent=True) or {}
-    u = USERS.get(d.get("email"))
-    if not u or u["password"] != d.get("password"):
+    email = (d.get("email") or "").strip().lower()
+    password = d.get("password") or ""
+
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT email, nama, password FROM users WHERE email = %s", (email,))
+            u = cur.fetchone()
+    else:
+        u = USERS.get(email)
+
+    if not u or not _verify_password(u["password"], password):
         return err("Email atau password salah", 401)
-    token = SIGNER.dumps({"email": d["email"]})
+    token = SIGNER.dumps({"email": email})
     return jsonify({"token": token, "nama": u["nama"]})
 
 
 # ----------------------------------------------------------------------------
 # CRUD generik: /rooms, /tenants, /payments
 # ----------------------------------------------------------------------------
-def validate(kind, d, create=True):
+def validate(kind, d, create=True, tenant_exists_fn=None):
     if create:
         miss = [k for k in REQUIRED[kind] if d.get(k) in (None, "")]
         if miss:
@@ -150,9 +428,20 @@ def validate(kind, d, create=True):
             d["harga"] = int(d["harga"])
         except (TypeError, ValueError):
             return "harga harus angka"
-    if kind == "payments" and d.get("tenant_id") and d["tenant_id"] not in TENANTS:
-        return "tenant_id tidak ditemukan"
+    if kind == "payments" and "jumlah" in d and d["jumlah"] not in (None, ""):
+        try:
+            d["jumlah"] = int(d["jumlah"])
+        except (TypeError, ValueError):
+            return "jumlah harus angka"
+    if kind == "payments" and d.get("tenant_id"):
+        exists = tenant_exists_fn(d["tenant_id"]) if tenant_exists_fn else (d["tenant_id"] in TENANTS)
+        if not exists:
+            return "tenant_id tidak ditemukan"
     return None
+
+
+def _filter_fields(kind, d):
+    return {k: v for k, v in d.items() if k in ALLOWED_FIELDS[kind]}
 
 
 def register_crud(kind):
@@ -160,12 +449,62 @@ def register_crud(kind):
 
     @auth_required
     def list_():
+        if use_postgres():
+            with db_cursor() as cur:
+                cur.execute(f"SELECT * FROM {kind} ORDER BY LENGTH(id), id")
+                return jsonify([dict(row) for row in cur.fetchall()])
         return jsonify([{"id": k, **v} for k, v in store.items()])
 
     @auth_required
     def create():
-        d = request.get_json(silent=True) or {}
-        e = validate(kind, d)
+        raw = request.get_json(silent=True) or {}
+        d = _filter_fields(kind, raw)
+
+        if use_postgres():
+            with db_cursor() as cur:
+                def _tenant_exists(tid):
+                    cur.execute("SELECT 1 FROM tenants WHERE id = %s", (tid,))
+                    return cur.fetchone() is not None
+
+                e = validate(kind, d, create=True, tenant_exists_fn=_tenant_exists)
+                if e:
+                    return err(e)
+
+                if kind == "rooms":
+                    d.setdefault("status", "kosong")
+                elif kind == "tenants":
+                    d.setdefault("status", "aktif")
+                    d.setdefault("room_id", None)
+                    d.setdefault("tgl_masuk", date.today().isoformat())
+                elif kind == "payments":
+                    cur.execute("SELECT room_id FROM tenants WHERE id = %s", (d["tenant_id"],))
+                    t = cur.fetchone()
+                    d.setdefault("room_id", t["room_id"] if t else None)
+                    if not d.get("jumlah"):
+                        if d.get("room_id"):
+                            cur.execute("SELECT harga FROM rooms WHERE id = %s", (d["room_id"],))
+                            r = cur.fetchone()
+                            d["jumlah"] = r["harga"] if r else 0
+                        else:
+                            d["jumlah"] = 0
+                    d.setdefault("tgl_bayar", date.today().isoformat())
+                    d.setdefault("status", "lunas")
+
+                cur.execute(f"SELECT id FROM {kind}")
+                existing = {row["id"] for row in cur.fetchall()}
+                _id = _next_id(existing, prefix)
+
+                cols = ["id"] + list(d.keys())
+                vals = [_id] + [d[k] for k in d.keys()]
+                placeholders = ", ".join(["%s"] * len(cols))
+                cur.execute(
+                    f"INSERT INTO {kind} ({', '.join(cols)}) VALUES ({placeholders}) RETURNING *",
+                    vals,
+                )
+                created = dict(cur.fetchone())
+                return jsonify(created), 201
+
+        e = validate(kind, d, create=True)
         if e:
             return err(e)
         if kind == "rooms":
@@ -174,41 +513,90 @@ def register_crud(kind):
             d.setdefault("status", "aktif")
             d.setdefault("room_id", None)
             d.setdefault("tgl_masuk", date.today().isoformat())
-        if kind == "payments":  # fitur lintas entitas: nominal otomatis dari kamar
+        if kind == "payments":
             t = TENANTS[d["tenant_id"]]
             d.setdefault("room_id", t["room_id"])
-            if not d.get("jumlah") and d["room_id"] in ROOMS:
-                d["jumlah"] = ROOMS[d["room_id"]]["harga"]
+            if not d.get("jumlah"):
+                if d["room_id"] in ROOMS:
+                    d["jumlah"] = ROOMS[d["room_id"]]["harga"]
+                else:
+                    d["jumlah"] = 0
             d.setdefault("tgl_bayar", date.today().isoformat())
             d.setdefault("status", "lunas")
-        _id = new_id(store, prefix)
+        _id = _next_id(set(store.keys()), prefix)
         store[_id] = d
         return jsonify({"id": _id, **d}), 201
 
     @auth_required
     def detail(_id):
+        if use_postgres():
+            with db_cursor() as cur:
+                cur.execute(f"SELECT * FROM {kind} WHERE id = %s", (_id,))
+                row = cur.fetchone()
+                if not row:
+                    return err("Data tidak ditemukan", 404)
+                return jsonify(dict(row))
         if _id not in store:
             return err("Data tidak ditemukan", 404)
         return jsonify({"id": _id, **store[_id]})
 
     @auth_required
     def update(_id):
+        raw = request.get_json(silent=True) or {}
+        d = _filter_fields(kind, raw)
+
+        if use_postgres():
+            with db_cursor() as cur:
+                cur.execute(f"SELECT * FROM {kind} WHERE id = %s", (_id,))
+                existing = cur.fetchone()
+                if not existing:
+                    return err("Data tidak ditemukan", 404)
+
+                def _tenant_exists(tid):
+                    cur.execute("SELECT 1 FROM tenants WHERE id = %s", (tid,))
+                    return cur.fetchone() is not None
+
+                e = validate(kind, d, create=False, tenant_exists_fn=_tenant_exists)
+                if e:
+                    return err(e)
+                if not d:
+                    return jsonify(dict(existing))
+                sets = ", ".join(f"{k} = %s" for k in d.keys())
+                cur.execute(
+                    f"UPDATE {kind} SET {sets} WHERE id = %s RETURNING *",
+                    list(d.values()) + [_id],
+                )
+                return jsonify(dict(cur.fetchone()))
+
         if _id not in store:
             return err("Data tidak ditemukan", 404)
-        d = request.get_json(silent=True) or {}
         e = validate(kind, d, create=False)
         if e:
             return err(e)
-        d.pop("id", None)
         store[_id].update(d)
         return jsonify({"id": _id, **store[_id]})
 
     @auth_required
     def delete(_id):
+        if use_postgres():
+            with db_cursor() as cur:
+                cur.execute(f"SELECT * FROM {kind} WHERE id = %s", (_id,))
+                row = cur.fetchone()
+                if not row:
+                    return err("Data tidak ditemukan", 404)
+                if kind == "rooms" and row["status"] == "terisi":
+                    return err("Kamar masih terisi, tidak bisa dihapus", 409)
+                if kind == "tenants" and row.get("room_id"):
+                    cur.execute("UPDATE rooms SET status = 'kosong' WHERE id = %s", (row["room_id"],))
+                cur.execute(f"DELETE FROM {kind} WHERE id = %s", (_id,))
+                return jsonify({"message": "Terhapus", "id": _id})
+
         if _id not in store:
             return err("Data tidak ditemukan", 404)
         if kind == "rooms" and store[_id]["status"] == "terisi":
             return err("Kamar masih terisi, tidak bisa dihapus", 409)
+        if kind == "tenants" and store[_id].get("room_id") in ROOMS:
+            ROOMS[store[_id]["room_id"]]["status"] = "kosong"
         del store[_id]
         return jsonify({"message": "Terhapus", "id": _id})
 
@@ -230,21 +618,64 @@ for _k in STORES:
 @app.post("/tenants/<tid>/checkin")
 @auth_required
 def checkin(tid):
-    t = TENANTS.get(tid)
     d = request.get_json(silent=True) or {}
-    r = ROOMS.get(d.get("room_id"))
+    room_id = d.get("room_id")
+    today = date.today().isoformat()
+
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT * FROM tenants WHERE id = %s", (tid,))
+            t = cur.fetchone()
+            cur.execute("SELECT * FROM rooms WHERE id = %s", (room_id,))
+            r = cur.fetchone()
+            if not t or not r:
+                return err("Penghuni atau kamar tidak ditemukan", 404)
+            if r["status"] != "kosong":
+                return err("Kamar tidak kosong", 409)
+            if t.get("room_id"):
+                cur.execute("UPDATE rooms SET status = 'kosong' WHERE id = %s", (t["room_id"],))
+            cur.execute(
+                "UPDATE tenants SET room_id = %s, status = 'aktif', tgl_masuk = %s "
+                "WHERE id = %s RETURNING *",
+                (room_id, today, tid),
+            )
+            updated_t = dict(cur.fetchone())
+            cur.execute(
+                "UPDATE rooms SET status = 'terisi' WHERE id = %s RETURNING *",
+                (room_id,),
+            )
+            updated_r = dict(cur.fetchone())
+            return jsonify({"tenant": updated_t, "room": updated_r})
+
+    t = TENANTS.get(tid)
+    r = ROOMS.get(room_id)
     if not t or not r:
         return err("Penghuni atau kamar tidak ditemukan", 404)
     if r["status"] != "kosong":
         return err("Kamar tidak kosong", 409)
-    t.update(room_id=d["room_id"], status="aktif", tgl_masuk=date.today().isoformat())
+    if t.get("room_id") in ROOMS:
+        ROOMS[t["room_id"]]["status"] = "kosong"
+    t.update(room_id=room_id, status="aktif", tgl_masuk=today)
     r["status"] = "terisi"
-    return jsonify({"tenant": {"id": tid, **t}, "room": {"id": d["room_id"], **r}})
+    return jsonify({"tenant": {"id": tid, **t}, "room": {"id": room_id, **r}})
 
 
 @app.post("/tenants/<tid>/checkout")
 @auth_required
 def checkout(tid):
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT * FROM tenants WHERE id = %s", (tid,))
+            t = cur.fetchone()
+            if not t or not t["room_id"]:
+                return err("Penghuni tidak ditemukan / belum menempati kamar", 404)
+            cur.execute("UPDATE rooms SET status = 'kosong' WHERE id = %s", (t["room_id"],))
+            cur.execute(
+                "UPDATE tenants SET room_id = NULL, status = 'nonaktif' WHERE id = %s RETURNING *",
+                (tid,),
+            )
+            return jsonify({"message": "Check-out berhasil", "tenant": dict(cur.fetchone())})
+
     t = TENANTS.get(tid)
     if not t or not t["room_id"]:
         return err("Penghuni tidak ditemukan / belum menempati kamar", 404)
@@ -256,32 +687,107 @@ def checkout(tid):
 @app.get("/tenants/<tid>/payments")
 @auth_required
 def history(tid):
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT 1 FROM tenants WHERE id = %s", (tid,))
+            if not cur.fetchone():
+                return err("Penghuni tidak ditemukan", 404)
+            cur.execute(
+                "SELECT * FROM payments WHERE tenant_id = %s ORDER BY LENGTH(id), id",
+                (tid,),
+            )
+            return jsonify([dict(row) for row in cur.fetchall()])
+
     if tid not in TENANTS:
         return err("Penghuni tidak ditemukan", 404)
     return jsonify([{"id": k, **p} for k, p in PAYMENTS.items() if p["tenant_id"] == tid])
 
 
-def _arrears(bulan):
+def _arrears_pg(cur, bulan):
+    cur.execute(
+        """
+        SELECT t.id AS tenant_id, t.nama, t.telepon, r.nomor, r.harga AS tagihan
+        FROM tenants t
+        LEFT JOIN rooms r ON r.id = t.room_id
+        WHERE t.status = 'aktif'
+          AND NOT EXISTS (
+              SELECT 1 FROM payments p
+              WHERE p.tenant_id = t.id AND p.bulan = %s AND p.status = 'lunas'
+          )
+        ORDER BY LENGTH(t.id), t.id
+        """,
+        (bulan,),
+    )
+    return [{**dict(row), "bulan": bulan} for row in cur.fetchall()]
+
+
+def _arrears_mem(bulan):
     paid = {p["tenant_id"] for p in PAYMENTS.values() if p["bulan"] == bulan and p["status"] == "lunas"}
     out = []
     for tid, t in TENANTS.items():
         if t["status"] == "aktif" and tid not in paid:
             r = ROOMS.get(t["room_id"], {})
-            out.append({"tenant_id": tid, "nama": t["nama"], "telepon": t["telepon"],
-                        "nomor": r.get("nomor"), "tagihan": r.get("harga"), "bulan": bulan})
+            out.append({
+                "tenant_id": tid,
+                "nama": t["nama"],
+                "telepon": t["telepon"],
+                "nomor": r.get("nomor"),
+                "tagihan": r.get("harga"),
+                "bulan": bulan,
+            })
     return out
 
 
 @app.get("/arrears")
 @auth_required
 def arrears():
-    return jsonify(_arrears(request.args.get("bulan") or date.today().strftime("%Y-%m")))
+    bulan = request.args.get("bulan") or date.today().strftime("%Y-%m")
+    if use_postgres():
+        with db_cursor() as cur:
+            return jsonify(_arrears_pg(cur, bulan))
+    return jsonify(_arrears_mem(bulan))
 
 
 @app.get("/stats")
 @auth_required
 def stats():
     bulan = date.today().strftime("%Y-%m")
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'terisi' THEN 1 ELSE 0 END) AS terisi FROM rooms")
+            counts = cur.fetchone()
+            total = int(counts["total"] or 0)
+            terisi = int(counts["terisi"] or 0)
+
+            cur.execute(
+                "SELECT bulan, SUM(jumlah) AS total FROM payments "
+                "WHERE status = 'lunas' GROUP BY bulan ORDER BY bulan ASC"
+            )
+            income = {row["bulan"]: int(row["total"]) for row in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT p.*, COALESCE(t.nama, '-') AS nama, COALESCE(r.nomor, '-') AS nomor
+                FROM payments p
+                LEFT JOIN tenants t ON t.id = p.tenant_id
+                LEFT JOIN rooms r ON r.id = p.room_id
+                ORDER BY p.tgl_bayar DESC, LENGTH(p.id) DESC, p.id DESC
+                LIMIT 5
+                """
+            )
+            recent = [dict(row) for row in cur.fetchall()]
+            menunggak = len(_arrears_pg(cur, bulan))
+
+            return jsonify({
+                "total_kamar": total,
+                "terisi": terisi,
+                "kosong": total - terisi,
+                "menunggak": menunggak,
+                "bulan": bulan,
+                "pendapatan_per_bulan": income,
+                "pembayaran_terbaru": recent,
+            })
+
     total = len(ROOMS)
     terisi = sum(1 for r in ROOMS.values() if r["status"] == "terisi")
     income = {}
@@ -293,9 +799,13 @@ def stats():
         p["nama"] = TENANTS.get(p["tenant_id"], {}).get("nama", "-")
         p["nomor"] = ROOMS.get(p["room_id"], {}).get("nomor", "-")
     return jsonify({
-        "total_kamar": total, "terisi": terisi, "kosong": total - terisi,
-        "menunggak": len(_arrears(bulan)), "bulan": bulan,
-        "pendapatan_per_bulan": dict(sorted(income.items())), "pembayaran_terbaru": recent,
+        "total_kamar": total,
+        "terisi": terisi,
+        "kosong": total - terisi,
+        "menunggak": len(_arrears_mem(bulan)),
+        "bulan": bulan,
+        "pendapatan_per_bulan": dict(sorted(income.items())),
+        "pembayaran_terbaru": recent,
     })
 
 

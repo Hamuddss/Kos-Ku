@@ -16,7 +16,8 @@
   <div class="app">
     <aside class="side">
       <div class="brand">KOS<span>-KU</span></div>
-      <nav class="nav">
+      <nav class="nav" id="profileNav">
+        <a href="dashboard.html" id="dashLink" class="hidden">Dashboard</a>
         <a href="index.html">Login</a>
         <a href="register.html">Register</a>
         <a href="profil.html" class="active">Profil Anggota</a>
@@ -35,6 +36,9 @@
     </main>
   </div>
   <script>
+    if (localStorage.getItem("token")) {
+      document.getElementById("dashLink").classList.remove("hidden");
+    }
     // Satu objek per anggota. Isi "foto" (mis. "foto/imran.jpg") jika ingin menampilkan foto.
     const anggota = [
       { nama: "Fadhil Syahda Andira", nim: "103012430052", peran: "Wireframe dan perencanaan desain" },

@@ -103,10 +103,15 @@ window.del = async (k, id) => { if (!confirm('Hapus data ini?')) return; try { a
 
 let current = 'dashboard';
 window.render = async v => {
-  current = v; await load();
+  current = v;
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.v === v));
   $('#title').textContent = titles[v];
-  $('#view').innerHTML = await views[v]();
+  try {
+    await load();
+    $('#view').innerHTML = await views[v]();
+  } catch (e) {
+    $('#view').innerHTML = `<div class="panel"><div class="msg">${e.message || 'Gagal memuat data'}</div></div>`;
+  }
 };
 document.querySelectorAll('#nav a').forEach(a => a.onclick = () => render(a.dataset.v));
 $('#logout').onclick = () => { localStorage.clear(); location.href = 'index.html'; };

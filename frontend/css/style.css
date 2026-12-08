@@ -46,6 +46,11 @@ h3,
     background: var(--primary-d)
 }
 
+.btn:disabled {
+    opacity: .65;
+    cursor: not-allowed
+}
+
 .btn.sec {
     background: var(--secondary);
     color: #1F2937
@@ -488,7 +493,7 @@ td {
     margin: 10px 0 0
 }
 
-.badge {
+.member .badge {
     display: inline-block;
     background: #DBEAFE;
     color: var(--primary-d);

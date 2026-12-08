@@ -1,26 +1,44 @@
 <!DOCTYPE html>
 <html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KOS-KU - Login</title><link rel="stylesheet" href="css/style.css"></head>
+<title>KOS-KU - Login</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Poppins:wght@600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css"></head>
 <body><div class="auth"><div class="auth-card">
   <div class="logo">K</div><h1>Selamat Datang</h1><p class="sub">Masuk ke KOS-KU untuk mengelola kos Anda</p>
-  <label>Email</label><input id="email" type="email" placeholder="admin@kosku.id" value="admin@kosku.id">
-  <label>Password</label><input id="password" type="password" placeholder="Masukkan password" value="admin123">
-  <div class="row"><span><input type="checkbox" id="remember">Ingat saya</span><a href="#">Lupa password?</a></div>
-  <div style="margin-top:18px"><button class="btn block" id="btnLogin">LOGIN</button></div>
+  <form id="loginForm">
+    <label for="email">Email</label><input id="email" type="email" placeholder="admin@kosku.id" value="admin@kosku.id" required>
+    <label for="password">Password</label><input id="password" type="password" placeholder="Masukkan password" value="admin123" required>
+    <div class="row"><span><input type="checkbox" id="remember">Ingat saya</span><a href="#">Lupa password?</a></div>
+    <div style="margin-top:18px"><button type="submit" class="btn block" id="btnLogin">LOGIN</button></div>
+  </form>
   <div class="msg" id="msg"></div>
   <div class="foot">Belum punya akun? <a href="register.html">Register</a><br><a href="profil.html">Profil Anggota</a></div>
 </div></div>
 <script src="js/config.js"></script>
 <script>
-document.getElementById('btnLogin').onclick = async () => {
+const form = document.getElementById('loginForm');
+const btn = document.getElementById('btnLogin');
+form.onsubmit = async (ev) => {
+  ev.preventDefault();
   const msg = document.getElementById('msg'); msg.textContent = '';
+  btn.disabled = true; btn.textContent = 'MEMPROSES...';
   try {
-    const r = await fetch(API_BASE + '/auth/login', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({email: email.value, password: password.value})});
-    const d = await r.json();
-    if (!r.ok) { msg.textContent = d.error; return; }
-    localStorage.setItem('token', d.token); localStorage.setItem('nama', d.nama);
+    const r = await fetch(API_BASE + '/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email.value, password: password.value })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { msg.textContent = d.error || ('Login gagal (HTTP ' + r.status + ')'); return; }
+    localStorage.setItem('token', d.token);
+    localStorage.setItem('nama', d.nama);
     location.href = 'dashboard.html';
-  } catch (e) { msg.textContent = 'Tidak bisa terhubung ke backend: ' + API_BASE; }
+  } catch (e) {
+    msg.textContent = 'Tidak bisa terhubung ke backend: ' + API_BASE;
+  } finally {
+    btn.disabled = false; btn.textContent = 'LOGIN';
+  }
 };
 </script></body></html>
