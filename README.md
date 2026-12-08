@@ -27,5 +27,4 @@ Login demo: `admin@kosku.id` / `admin123`. Alamat backend diatur di `frontend/js
 ## Catatan
 Data tiap instance berdiri sendiri (in-memory). Saat dijalankan di banyak instance di belakang
 Load Balancer, aktifkan sticky session; token login ditandatangani (SECRET_KEY sama) sehingga sah di semua instance.
-.
 
