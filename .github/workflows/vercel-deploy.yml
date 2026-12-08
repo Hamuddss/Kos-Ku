@@ -1,0 +1,25 @@
+name: Trigger Vercel Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Skip when the Vercel Hobby owner pushes (Vercel auto-deploys those directly)
+    if: github.event_name == 'workflow_dispatch' || github.actor != 'Hamuddss'
+    steps:
+      - name: Trigger Vercel Deploy Hook
+        env:
+          VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$VERCEL_DEPLOY_HOOK" ]; then
+            echo "ERROR: Secret VERCEL_DEPLOY_HOOK belum diatur di GitHub Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          curl --fail --silent --show-error -X POST "$VERCEL_DEPLOY_HOOK"
+          echo ""
+          echo "Vercel deployment triggered successfully."
