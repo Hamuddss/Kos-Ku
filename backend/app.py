@@ -7,11 +7,13 @@ Jalankan lokal:  python app.py   -> http://localhost:5000
 """
 import atexit
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
+import json
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import threading
 import time
@@ -74,6 +76,12 @@ _load_local_env()
 # ----------------------------------------------------------------------------
 SIGNER = URLSafeTimedSerializer(os.environ.get("SECRET_KEY", "kosku-dev-secret"))
 TOKEN_MAX_AGE = 8 * 3600
+WIB = timezone(timedelta(hours=7))
+MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def today_wib():
+    return datetime.now(WIB).date()
 
 SEED_USERS = {
     "admin@kosku.id": {"nama": "Pemilik Kos", "password": "admin123"},
@@ -136,7 +144,7 @@ REQUIRED = {
     "payments": ["tenant_id", "bulan"],
 }
 ALLOWED_FIELDS = {
-    "rooms": ("nomor", "tipe", "harga", "status"),
+    "rooms": ("nomor", "tipe", "harga", "status", "layout_json"),
     "tenants": ("nama", "telepon", "room_id", "tgl_masuk", "status"),
     "payments": ("tenant_id", "room_id", "bulan", "jumlah", "tgl_bayar", "status"),
 }
@@ -144,7 +152,7 @@ ALLOWED_FIELDS = {
 _db_init_lock = threading.Lock()
 _db_initialized = False
 _pg_pool = queue.LifoQueue(maxsize=5)
-_IDLE_CHECK_SECONDS = 45.0
+_IDLE_CHECK_SECONDS = 15.0
 
 
 def get_database_url():
@@ -249,7 +257,8 @@ def _init_schema_and_seed(conn):
             nomor TEXT NOT NULL,
             tipe TEXT NOT NULL,
             harga INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'kosong'
+            status TEXT NOT NULL DEFAULT 'kosong',
+            layout_json TEXT
         )
         """,
         """
@@ -273,10 +282,24 @@ def _init_schema_and_seed(conn):
             status TEXT NOT NULL DEFAULT 'lunas'
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS member_photos (
+            member_id TEXT PRIMARY KEY,
+            photo_data TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
     ]
     with conn.cursor() as cur:
         for stmt in ddl_statements:
             cur.execute(stmt)
+        # Hanya jalankan ALTER TABLE jika kolom layout_json memang belum ada (hindari lock saat cold start)
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'rooms' AND column_name = 'layout_json'"
+        )
+        if cur.fetchone() is None:
+            cur.execute("ALTER TABLE rooms ADD COLUMN layout_json TEXT")
         cur.execute(
             "INSERT INTO app_meta (key, value) VALUES ('seeded', '1') "
             "ON CONFLICT (key) DO NOTHING RETURNING key"
@@ -379,6 +402,7 @@ def add_cors(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    resp.headers.setdefault("Cache-Control", "no-store")
     return resp
 
 
@@ -450,6 +474,10 @@ def register():
     password = d.get("password") or ""
     if not nama or not email or not password:
         return err("nama, email, password wajib diisi")
+    if "@" not in email or "." not in email.split("@")[-1]:
+        return err("Format email tidak valid")
+    if len(password) < 6:
+        return err("Password minimal 6 karakter")
 
     hashed = generate_password_hash(password)
     if use_postgres():
@@ -490,21 +518,60 @@ def login():
 # ----------------------------------------------------------------------------
 # CRUD generik: /rooms, /tenants, /payments
 # ----------------------------------------------------------------------------
+VALID_STATUS = {
+    "rooms": {"kosong", "terisi"},
+    "tenants": {"aktif", "nonaktif"},
+    "payments": {"lunas", "belum"},
+}
+
+
 def validate(kind, d, create=True, tenant_exists_fn=None):
+    for str_key in ("nomor", "tipe", "nama", "telepon", "bulan", "status"):
+        if str_key in d and isinstance(d[str_key], str):
+            d[str_key] = d[str_key].strip()
+
     if create:
         miss = [k for k in REQUIRED[kind] if d.get(k) in (None, "")]
         if miss:
             return f"Field wajib: {', '.join(miss)}"
+    else:
+        for req_k in REQUIRED[kind]:
+            if req_k in d and d[req_k] in (None, ""):
+                return f"Field {req_k} tidak boleh kosong"
+
+    if "status" in d and d["status"] not in VALID_STATUS[kind]:
+        return f"Status tidak valid untuk {kind}"
+
     if kind == "rooms" and "harga" in d:
         try:
             d["harga"] = int(d["harga"])
         except (TypeError, ValueError):
             return "harga harus angka"
+        if d["harga"] < 0:
+            return "harga tidak boleh negatif"
+
+    if kind == "rooms" and "layout_json" in d and d["layout_json"] is not None:
+        if not isinstance(d["layout_json"], str) or len(d["layout_json"]) > 16000:
+            return "format denah kamar tidak valid"
+        try:
+            parsed_layout = json.loads(d["layout_json"])
+            if not isinstance(parsed_layout, dict):
+                return "format denah kamar harus berupa objek JSON"
+        except (TypeError, ValueError):
+            return "format denah kamar bukan JSON yang valid"
+
+    if kind == "payments" and "bulan" in d and d["bulan"] not in (None, ""):
+        if not MONTH_RE.match(str(d["bulan"])):
+            return "Format bulan harus YYYY-MM"
+
     if kind == "payments" and "jumlah" in d and d["jumlah"] not in (None, ""):
         try:
             d["jumlah"] = int(d["jumlah"])
         except (TypeError, ValueError):
             return "jumlah harus angka"
+        if d["jumlah"] < 0:
+            return "jumlah tidak boleh negatif"
+
     if kind == "payments" and d.get("tenant_id"):
         exists = tenant_exists_fn(d["tenant_id"]) if tenant_exists_fn else (d["tenant_id"] in TENANTS)
         if not exists:
@@ -545,10 +612,18 @@ def register_crud(kind):
                 if kind == "rooms":
                     d.setdefault("status", "kosong")
                 elif kind == "tenants":
-                    d.setdefault("status", "aktif")
                     d.setdefault("room_id", None)
-                    d.setdefault("tgl_masuk", date.today().isoformat())
+                    d.setdefault("status", "aktif" if d.get("room_id") else "nonaktif")
+                    d.setdefault("tgl_masuk", today_wib().isoformat())
                 elif kind == "payments":
+                    d.setdefault("status", "lunas")
+                    if d["status"] == "lunas":
+                        cur.execute(
+                            "SELECT 1 FROM payments WHERE tenant_id = %s AND bulan = %s AND status = 'lunas'",
+                            (d["tenant_id"], d["bulan"]),
+                        )
+                        if cur.fetchone():
+                            return err("Pembayaran lunas untuk penghuni dan bulan ini sudah tercatat", 409)
                     cur.execute("SELECT room_id FROM tenants WHERE id = %s", (d["tenant_id"],))
                     t = cur.fetchone()
                     d.setdefault("room_id", t["room_id"] if t else None)
@@ -559,8 +634,7 @@ def register_crud(kind):
                             d["jumlah"] = r["harga"] if r else 0
                         else:
                             d["jumlah"] = 0
-                    d.setdefault("tgl_bayar", date.today().isoformat())
-                    d.setdefault("status", "lunas")
+                    d.setdefault("tgl_bayar", today_wib().isoformat())
 
                 cur.execute(f"SELECT id FROM {kind}")
                 existing = {row["id"] for row in cur.fetchall()}
@@ -582,10 +656,16 @@ def register_crud(kind):
         if kind == "rooms":
             d.setdefault("status", "kosong")
         if kind == "tenants":
-            d.setdefault("status", "aktif")
             d.setdefault("room_id", None)
-            d.setdefault("tgl_masuk", date.today().isoformat())
+            d.setdefault("status", "aktif" if d.get("room_id") else "nonaktif")
+            d.setdefault("tgl_masuk", today_wib().isoformat())
         if kind == "payments":
+            d.setdefault("status", "lunas")
+            if d["status"] == "lunas" and any(
+                p["tenant_id"] == d["tenant_id"] and p["bulan"] == d["bulan"] and p["status"] == "lunas"
+                for p in PAYMENTS.values()
+            ):
+                return err("Pembayaran lunas untuk penghuni dan bulan ini sudah tercatat", 409)
             t = TENANTS[d["tenant_id"]]
             d.setdefault("room_id", t["room_id"])
             if not d.get("jumlah"):
@@ -593,8 +673,7 @@ def register_crud(kind):
                     d["jumlah"] = ROOMS[d["room_id"]]["harga"]
                 else:
                     d["jumlah"] = 0
-            d.setdefault("tgl_bayar", date.today().isoformat())
-            d.setdefault("status", "lunas")
+            d.setdefault("tgl_bayar", today_wib().isoformat())
         _id = _next_id(set(store.keys()), prefix)
         store[_id] = d
         return jsonify({"id": _id, **d}), 201
@@ -667,8 +746,11 @@ def register_crud(kind):
             return err("Data tidak ditemukan", 404)
         if kind == "rooms" and store[_id]["status"] == "terisi":
             return err("Kamar masih terisi, tidak bisa dihapus", 409)
-        if kind == "tenants" and store[_id].get("room_id") in ROOMS:
-            ROOMS[store[_id]["room_id"]]["status"] = "kosong"
+        if kind == "tenants":
+            if store[_id].get("room_id") in ROOMS:
+                ROOMS[store[_id]["room_id"]]["status"] = "kosong"
+            for pid in [k for k, p in PAYMENTS.items() if p["tenant_id"] == _id]:
+                del PAYMENTS[pid]
         del store[_id]
         return jsonify({"message": "Terhapus", "id": _id})
 
@@ -692,7 +774,7 @@ for _k in STORES:
 def checkin(tid):
     d = request.get_json(silent=True) or {}
     room_id = d.get("room_id")
-    today = date.today().isoformat()
+    today = today_wib().isoformat()
 
     if use_postgres():
         with db_cursor() as cur:
@@ -782,6 +864,7 @@ def _arrears_pg(cur, bulan):
         FROM tenants t
         LEFT JOIN rooms r ON r.id = t.room_id
         WHERE t.status = 'aktif'
+          AND t.room_id IS NOT NULL
           AND NOT EXISTS (
               SELECT 1 FROM payments p
               WHERE p.tenant_id = t.id AND p.bulan = %s AND p.status = 'lunas'
@@ -797,7 +880,7 @@ def _arrears_mem(bulan):
     paid = {p["tenant_id"] for p in PAYMENTS.values() if p["bulan"] == bulan and p["status"] == "lunas"}
     out = []
     for tid, t in TENANTS.items():
-        if t["status"] == "aktif" and tid not in paid:
+        if t["status"] == "aktif" and t.get("room_id") and tid not in paid:
             r = ROOMS.get(t["room_id"], {})
             out.append({
                 "tenant_id": tid,
@@ -813,7 +896,7 @@ def _arrears_mem(bulan):
 @app.get("/arrears")
 @auth_required
 def arrears():
-    bulan = request.args.get("bulan") or date.today().strftime("%Y-%m")
+    bulan = request.args.get("bulan") or today_wib().strftime("%Y-%m")
     if use_postgres():
         with db_cursor() as cur:
             return jsonify(_arrears_pg(cur, bulan))
@@ -832,7 +915,7 @@ def _compute_stats(rooms_list, tenants_list, payments_list, bulan):
         if p["bulan"] == bulan and p["status"] == "lunas"
     }
     menunggak = sum(
-        1 for t in tenants_list if t["status"] == "aktif" and t["id"] not in paid_this_month
+        1 for t in tenants_list if t["status"] == "aktif" and t.get("room_id") and t["id"] not in paid_this_month
     )
 
     income = {}
@@ -868,7 +951,7 @@ def _compute_stats(rooms_list, tenants_list, payments_list, bulan):
 @auth_required
 def bootstrap():
     """Ambil rooms, tenants, payments, dan ringkasan stats dalam 1 request & 1 koneksi DB."""
-    bulan = date.today().strftime("%Y-%m")
+    bulan = today_wib().strftime("%Y-%m")
     if use_postgres():
         with db_cursor() as cur:
             cur.execute("SELECT * FROM rooms ORDER BY LENGTH(id), id")
@@ -893,7 +976,7 @@ def bootstrap():
 @app.get("/stats")
 @auth_required
 def stats():
-    bulan = date.today().strftime("%Y-%m")
+    bulan = today_wib().strftime("%Y-%m")
     if use_postgres():
         with db_cursor() as cur:
             cur.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'terisi' THEN 1 ELSE 0 END) AS terisi FROM rooms")
@@ -936,7 +1019,11 @@ def stats():
     for p in PAYMENTS.values():
         if p["status"] == "lunas":
             income[p["bulan"]] = income.get(p["bulan"], 0) + p["jumlah"]
-    recent = sorted(({"id": k, **p} for k, p in PAYMENTS.items()), key=lambda x: x["tgl_bayar"], reverse=True)[:5]
+    recent = sorted(
+        ({"id": k, **p} for k, p in PAYMENTS.items()),
+        key=lambda x: (x["tgl_bayar"], len(x["id"]), x["id"]),
+        reverse=True,
+    )[:5]
     for p in recent:
         p["nama"] = TENANTS.get(p["tenant_id"], {}).get("nama", "-")
         p["nomor"] = ROOMS.get(p["room_id"], {}).get("nomor", "-")
@@ -949,6 +1036,16 @@ def stats():
         "pendapatan_per_bulan": dict(sorted(income.items())),
         "pembayaran_terbaru": recent,
     })
+
+
+@app.get("/members/photos")
+def list_member_photos():
+    """Ambil foto profil anggota dari PostgreSQL (Neon) untuk halaman profil."""
+    if use_postgres():
+        with db_cursor() as cur:
+            cur.execute("SELECT member_id, photo_data FROM member_photos")
+            return jsonify({row["member_id"]: row["photo_data"] for row in cur.fetchall()})
+    return jsonify({})
 
 
 if __name__ == "__main__":

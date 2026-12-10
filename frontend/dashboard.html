@@ -1,25 +1,182 @@
 <!DOCTYPE html>
-<html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KOS-KU - Dashboard</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Poppins:wght@600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css"></head>
-<body><div class="app">
-  <aside class="side">
+<html lang="id">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>KOS-KU - Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+  <header class="mobile-bar">
+    <button class="menu-btn" id="menuBtn" aria-label="Buka menu navigasi">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <line x1="4" y1="7" x2="20" y2="7" />
+        <line x1="4" y1="12" x2="20" y2="12" />
+        <line x1="4" y1="17" x2="20" y2="17" />
+      </svg>
+    </button>
     <div class="brand">KOS<span>-KU</span></div>
-    <nav class="nav" id="nav">
-      <a data-v="dashboard" class="active">Dashboard</a><a data-v="rooms">Kamar</a><a data-v="tenants">Penghuni</a>
-      <a data-v="payments">Pembayaran</a><a data-v="arrears">Penunggak</a>
-    </nav>
-    <div class="bottom nav"><a href="profil.html">Profil Anggota</a><a id="logout">Keluar</a></div>
-  </aside>
-  <main class="main">
-    <div class="top"><h2 id="title">Dashboard</h2><div class="who" id="who"></div></div>
-    <section id="view"></section>
-  </main>
-</div>
-<div class="modal-bg" id="modalBg"><div class="modal"><h3 id="mTitle"></h3><div id="mBody"></div>
-  <div class="msg" id="mMsg"></div>
-  <div class="btns"><button class="btn ghost" id="mCancel">Batal</button><button class="btn" id="mOk">Simpan</button></div></div></div>
-<script src="js/config.js"></script><script src="js/app.js"></script></body></html>
+    <div style="width:36px"></div>
+  </header>
+
+  <div class="side-backdrop" id="sideBackdrop"></div>
+
+  <div class="app">
+    <aside class="side" id="sidebar">
+      <div class="brand-wrap">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 10.5L12 3l9 7.5" />
+            <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5" />
+            <path d="M9.5 21v-6.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V21" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand">KOS<span>-KU</span></div>
+          <div class="brand-sub">Manajemen Kos</div>
+        </div>
+      </div>
+
+      <div class="nav-label">Kelola</div>
+      <nav class="nav" id="nav">
+        <a data-v="dashboard" class="active">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="9" rx="2" />
+            <rect x="14" y="3" width="7" height="5" rx="2" />
+            <rect x="14" y="12" width="7" height="9" rx="2" />
+            <rect x="3" y="16" width="7" height="5" rx="2" />
+          </svg>
+          Dashboard
+        </a>
+        <a data-v="rooms">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 20V8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12" />
+            <path d="M2 20h20" />
+            <path d="M7 13h10" />
+            <path d="M7 10a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v3H7v-3Z" />
+          </svg>
+          Kamar
+        </a>
+        <a data-v="tenants">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          Penghuni
+        </a>
+        <a data-v="payments">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="5" width="20" height="14" rx="2.5" />
+            <line x1="2" y1="10" x2="22" y2="10" />
+            <line x1="6" y1="15" x2="10" y2="15" />
+          </svg>
+          Pembayaran
+        </a>
+        <a data-v="arrears">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <circle cx="12" cy="16" r="0.7" fill="currentColor" />
+          </svg>
+          Penunggak
+          <span class="nav-count hidden" id="arrearsBadge">0</span>
+        </a>
+      </nav>
+
+      <div class="bottom nav">
+        <a id="logout" class="logout-link">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+          Keluar
+        </a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="top">
+        <div class="top-left">
+          <h2 id="title">Dashboard</h2>
+          <p class="top-sub" id="subtitle">Ringkasan kamar dan pemasukan kos Anda</p>
+        </div>
+        <div class="who-chip">
+          <div class="who-avatar" id="whoAv">PK</div>
+          <div class="who-meta">
+            <span class="who-name" id="who"></span>
+            <span class="who-date" id="todayDate"></span>
+          </div>
+        </div>
+      </div>
+
+      <section id="view"></section>
+    </main>
+  </div>
+
+  <!-- Form Modal -->
+  <div class="modal-bg" id="modalBg" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="mTitle"></h3>
+        <button type="button" class="modal-x" id="mClose" aria-label="Tutup modal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <form id="mForm">
+        <div id="mBody"></div>
+        <div class="msg" id="mMsg"></div>
+        <div class="btns">
+          <button type="button" class="btn ghost" id="mCancel">Batal</button>
+          <button type="submit" class="btn" id="mOk">Simpan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Modal -->
+  <div class="modal-bg" id="confirmBg" role="dialog" aria-modal="true" aria-labelledby="cTitle">
+    <div class="modal" style="max-width:380px">
+      <div class="modal-head">
+        <h3 id="cTitle">Konfirmasi</h3>
+        <button type="button" class="modal-x" id="cClose" aria-label="Tutup konfirmasi">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <p class="modal-desc" id="cDesc"></p>
+      <div class="btns">
+        <button type="button" class="btn ghost" id="cCancel">Batal</button>
+        <button type="button" class="btn danger" id="cOk">Lanjutkan</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toasts" aria-live="polite"></div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module" src="js/room3d.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/app.js"></script>
+</body>
+
+</html>
